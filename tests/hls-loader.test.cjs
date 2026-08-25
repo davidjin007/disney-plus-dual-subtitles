@@ -133,3 +133,41 @@ test('language identity change resets processed segments even when playlist URL 
   assert.equal(segmentReads, 2);
   assert.deepEqual(published.map(cue => cue.text), ['English', '中文']);
 });
+
+test('standalone VTT with local timestamps is rejected unless explicitly identified as a full track', async () => {
+  const published = [];
+  const errors = [];
+  const loader = hls.createTrackLoader({
+    fetchFn: async () => response(vtt('Ambiguous local segment')),
+    onCues(incoming) { published.push(...incoming); },
+    onError(error) { errors.push(error.code); }
+  });
+
+  const result = await loader.load({
+    playlistUrl: 'https://media.example/subs/intercepted-segment.vtt',
+    track: 'primary'
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(published, []);
+  assert.deepEqual(errors, ['VTT_UNANCHORED']);
+});
+
+test('positively identified standalone full-track VTT may use its absolute cue timestamps', async () => {
+  const published = [];
+  const loader = hls.createTrackLoader({
+    fetchFn: async () => response('WEBVTT\n\n00:01:01.000 --> 00:01:02.000\nFull track\n'),
+    onCues(incoming) { published.push(...incoming); }
+  });
+
+  const result = await loader.load({
+    playlistUrl: 'https://media.example/subs/full-track.vtt',
+    track: 'secondary',
+    allowStandaloneAbsolute: true
+  });
+
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(published.map(cue => ({ start: cue.start, text: cue.text })), [
+    { start: 61, text: 'Full track' }
+  ]);
+});

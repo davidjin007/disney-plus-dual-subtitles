@@ -49,6 +49,35 @@ test('seek gate hides the old cue until a changed presentation clock arrives', (
   assert.equal(clock.snapshot().renderAllowed, true);
 });
 
+test('seek gate rejects an internal clock sampled before the active video reaches the new position', () => {
+  const video = {};
+  const clock = makeClock();
+
+  clock.acceptClock({
+    presentationTimeSec: 4,
+    videoTimeSec: 24,
+    source: 'playback-session',
+    observedAt: 1000
+  }, video, 24);
+  clock.beginSeek({ videoTimeSec: 120, videoToken: video, observedAt: 1100 });
+
+  assert.equal(clock.acceptClock({
+    presentationTimeSec: 51,
+    videoTimeSec: 51,
+    source: 'playback-session',
+    observedAt: 1200
+  }, video, 120), false);
+  assert.equal(clock.snapshot().renderAllowed, false);
+
+  assert.equal(clock.acceptClock({
+    presentationTimeSec: 120,
+    videoTimeSec: 120,
+    source: 'playback-session',
+    observedAt: 1300
+  }, video, 120), true);
+  assert.equal(clock.effectiveTime(120, video), 120);
+});
+
 test('a fresh playback-session clock outranks shadow and accessibility clocks', () => {
   const video = {};
   const clock = makeClock();
@@ -228,4 +257,24 @@ test('message payload contract accepts only known sources and finite seconds', (
     source: 'playback-session',
     observedAt: 1200
   }), false);
+});
+
+test('navigation gate rejects responses started by an older SPA route generation', () => {
+  assert.equal(typeof timeline.isNavigationStatePayload, 'function');
+  assert.equal(typeof timeline.isCurrentNavigationMessage, 'function');
+  const current = { generation: 7, routeKey: '/play/episode-b' };
+
+  assert.equal(timeline.isNavigationStatePayload(current), true);
+  assert.equal(timeline.isCurrentNavigationMessage({
+    navigationGeneration: 7,
+    navigationRouteKey: '/play/episode-b'
+  }, current, '/play/episode-b'), true);
+  assert.equal(timeline.isCurrentNavigationMessage({
+    navigationGeneration: 6,
+    navigationRouteKey: '/play/episode-a'
+  }, current, '/play/episode-b'), false);
+  assert.equal(timeline.isCurrentNavigationMessage({
+    navigationGeneration: 6,
+    navigationRouteKey: '/play/episode-b'
+  }, current, '/play/episode-b'), false);
 });

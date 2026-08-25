@@ -2,14 +2,64 @@
 // Content scripts run in an isolated world and cannot intercept the page's network requests directly.
 
 (function hookNetworkRequests() {
+  const installKey = '__DISNEY_DUAL_SUBTITLES_INJECTOR_V131__';
+  if (window[installKey]) return;
+  window[installKey] = true;
+
   console.log("Disney+ Dual Subtitles: Injector loaded, hooking network requests.");
 
   let lastClockFingerprint = '';
   const observedVideos = new WeakSet();
+  let navigationGeneration = 0;
+  let navigationRouteKey = getNavigationRouteKey();
+
+  function getNavigationRouteKey() {
+    return `${location.pathname || ''}${location.search || ''}${location.hash || ''}` || '/';
+  }
+
+  function publishNavigationState() {
+    window.postMessage({
+      type: 'DISNEY_DUAL_NAVIGATION',
+      payload: {
+        generation: navigationGeneration,
+        routeKey: navigationRouteKey
+      }
+    }, location.origin);
+  }
+
+  function refreshNavigationState() {
+    const nextRouteKey = getNavigationRouteKey();
+    if (nextRouteKey === navigationRouteKey) return false;
+    navigationRouteKey = nextRouteKey;
+    navigationGeneration += 1;
+    publishNavigationState();
+    return true;
+  }
+
+  function requestNavigationSnapshot() {
+    refreshNavigationState();
+    return {
+      generation: navigationGeneration,
+      routeKey: navigationRouteKey
+    };
+  }
+
+  for (const methodName of ['pushState', 'replaceState']) {
+    const originalMethod = history[methodName];
+    if (typeof originalMethod !== 'function') continue;
+    history[methodName] = function(...args) {
+      const result = originalMethod.apply(this, args);
+      refreshNavigationState();
+      return result;
+    };
+  }
+
+  publishNavigationState();
 
   // Intercept XMLHttpRequest
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+    const requestNavigation = requestNavigationSnapshot();
     this.addEventListener('load', function() {
       const responseUrl = this.responseURL || url;
       // Depending on responseType, try to capture text
@@ -17,7 +67,7 @@
       if (!this.responseType || this.responseType === "text" || this.responseType === "") {
         try { text = this.responseText; } catch(e) {}
       }
-      checkTargetUrl(responseUrl, text);
+      checkTargetUrl(responseUrl, text, requestNavigation);
     });
     return origOpen.apply(this, [method, url, ...rest]);
   };
@@ -25,6 +75,7 @@
   // Intercept Fetch
   const origFetch = window.fetch;
   window.fetch = async function(...args) {
+    const requestNavigation = requestNavigationSnapshot();
     const request = args[0];
     let url = "";
 
@@ -45,12 +96,12 @@
        } catch(e) {}
     }
     
-    checkTargetUrl(response.url || url, text);
+    checkTargetUrl(response.url || url, text, requestNavigation);
     
     return response;
   };
 
-  function checkTargetUrl(url, responseText = "") {
+  function checkTargetUrl(url, responseText = "", requestNavigation = requestNavigationSnapshot()) {
     if (!url) return;
 
     if (url.includes('.vtt') || url.includes('.m3u8') || url.includes('/v1/hls/') || url.includes('/v1/dash/')) {
@@ -69,7 +120,9 @@
          url: url,
          lang: lang || 'unknown',
          isMaster: isMaster,
-         subtitlesMap: subtitlesMap
+         subtitlesMap: subtitlesMap,
+         navigationGeneration: requestNavigation.generation,
+         navigationRouteKey: requestNavigation.routeKey
        }, '*');
     }
   }
@@ -210,5 +263,8 @@
   });
 
   setTimeout(() => publishPlaybackClock(true), 0);
-  setInterval(() => publishPlaybackClock(false), 500);
+  setInterval(() => {
+    refreshNavigationState();
+    publishPlaybackClock(false);
+  }, 500);
 })();

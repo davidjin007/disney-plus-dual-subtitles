@@ -58,10 +58,29 @@
     return isFiniteSecond(seconds) ? seconds : null;
   }
 
+  function isNavigationStatePayload(payload) {
+    return Boolean(payload
+      && Number.isSafeInteger(payload.generation)
+      && payload.generation >= 0
+      && typeof payload.routeKey === 'string'
+      && payload.routeKey.length > 0
+      && payload.routeKey.length <= 2048);
+  }
+
+  function isCurrentNavigationMessage(message, currentState, currentRouteKey) {
+    if (!message || !isNavigationStatePayload(currentState)) return false;
+    return Number.isSafeInteger(message.navigationGeneration)
+      && message.navigationGeneration === currentState.generation
+      && typeof message.navigationRouteKey === 'string'
+      && message.navigationRouteKey === currentState.routeKey
+      && message.navigationRouteKey === currentRouteKey;
+  }
+
   function createSeekClock(options = {}) {
     const changedThresholdSec = options.changedThresholdSec ?? 0.25;
     const relativeMaxDeltaSec = options.relativeMaxDeltaSec ?? 10.5;
     const sourceStaleMs = options.sourceStaleMs ?? 1500;
+    const videoMatchToleranceSec = options.videoMatchToleranceSec ?? 1.5;
 
     let generation = 0;
     let anchor = null;
@@ -71,10 +90,12 @@
       return isPlaybackClockPayload(sample);
     }
 
-    function acceptClock(sample, videoToken) {
+    function acceptClock(sample, videoToken, currentVideoTimeSec = null) {
       if (!videoToken || !validSample(sample)) return false;
 
       if (seek) {
+        if (isFiniteSecond(currentVideoTimeSec)
+          && Math.abs(sample.videoTimeSec - currentVideoTimeSec) > videoMatchToleranceSec) return false;
         if (sample.observedAt < seek.observedAt) return false;
         if (sample.source === 'accessibility' && Number.isFinite(seek.accessibilityTimeSec)
           && Math.abs(sample.presentationTimeSec - seek.accessibilityTimeSec) <= changedThresholdSec) {
@@ -178,6 +199,8 @@
   return {
     createSeekClock,
     isPlaybackClockPayload,
+    isCurrentNavigationMessage,
+    isNavigationStatePayload,
     parseAccessibilityTimeSec,
     selectProgressTimeSec,
     SOURCE_PRIORITY

@@ -6,7 +6,7 @@ const { join } = require('node:path');
 
 const source = readFileSync(join(__dirname, '..', 'js', 'inject.js'), 'utf8');
 
-function loadInjector({ players = [], videoTimeSec = 24 } = {}) {
+function loadInjector({ players = [], videoTimeSec = 24, fetchFn = null } = {}) {
   const posted = [];
   const listeners = new Map();
   const video = {
@@ -23,14 +23,33 @@ function loadInjector({ players = [], videoTimeSec = 24 } = {}) {
     constructor(url) { this.url = url; }
   }
 
+  const pageLocation = {
+    origin: 'https://www.disneyplus.com',
+    href: 'https://www.disneyplus.com/play/episode-a',
+    pathname: '/play/episode-a',
+    search: '',
+    hash: ''
+  };
+  const history = {
+    pushState(_state, _unused, nextPath) {
+      const next = new URL(nextPath, pageLocation.href);
+      Object.assign(pageLocation, {
+        href: next.href,
+        pathname: next.pathname,
+        search: next.search,
+        hash: next.hash
+      });
+    },
+    replaceState(_state, _unused, nextPath) { this.pushState(_state, _unused, nextPath); }
+  };
   const window = {
     addEventListener(type, listener) { listeners.set(type, listener); },
-    fetch: async () => ({ clone: () => ({ text: async () => '' }), url: '' }),
+    fetch: fetchFn || (async () => ({ clone: () => ({ text: async () => '' }), url: '' })),
     postMessage(message, targetOrigin) { posted.push({ message, targetOrigin }); }
   };
   window.window = window;
 
-  vm.runInNewContext(source, {
+  const context = vm.createContext({
     clearTimeout() {},
     console: { error() {}, log() {} },
     document: {
@@ -42,9 +61,8 @@ function loadInjector({ players = [], videoTimeSec = 24 } = {}) {
         return [];
       }
     },
-    location: {
-      origin: 'https://www.disneyplus.com'
-    },
+    history,
+    location: pageLocation,
     performance: { now: () => 1234 },
     Request: MockRequest,
     setInterval() { return 0; },
@@ -53,6 +71,8 @@ function loadInjector({ players = [], videoTimeSec = 24 } = {}) {
     window,
     XMLHttpRequest: MockXmlHttpRequest
   });
+  const runAgain = () => vm.runInContext(source, context);
+  runAgain();
 
   const listener = listeners.get('message');
   if (listener) {
@@ -63,7 +83,7 @@ function loadInjector({ players = [], videoTimeSec = 24 } = {}) {
     });
   }
 
-  return { posted, video, window };
+  return { history, posted, runAgain, video, window };
 }
 
 test('injector publishes the matching Disney playback-session presentation clock', () => {
@@ -132,4 +152,41 @@ test('injector rejects missing or out-of-range internal timeline values', () => 
     }]
   });
   assert.equal(outOfRange.posted.some(({ message }) => message.type === 'DISNEY_DUAL_PLAYBACK_CLOCK'), false);
+});
+
+test('network responses retain the SPA navigation generation from request start', async () => {
+  let resolvePlaylistText;
+  const playlistText = new Promise(resolve => { resolvePlaylistText = resolve; });
+  const { history, posted, window } = loadInjector({
+    fetchFn: async () => ({
+      clone: () => ({ text: () => playlistText }),
+      url: 'https://media.example/master.m3u8'
+    })
+  });
+
+  const pending = window.fetch('https://media.example/master.m3u8');
+  await Promise.resolve();
+  history.pushState({}, '', '/play/episode-b');
+  resolvePlaylistText('#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="en.m3u8"');
+  await pending;
+
+  const navigationStates = posted.filter(({ message }) => message.type === 'DISNEY_DUAL_NAVIGATION');
+  const intercept = posted.find(({ message }) => message.type === 'DISNEY_SUB_INTERCEPT');
+  assert.deepEqual(navigationStates.map(({ message }) => message.payload.generation), [0, 1]);
+  assert.equal(intercept.message.navigationGeneration, 0);
+  assert.equal(intercept.message.navigationRouteKey, '/play/episode-a');
+});
+
+test('injector installation is idempotent when extension settings reinitialize content', () => {
+  const { posted, runAgain } = loadInjector();
+  const initialNavigationMessages = posted.filter(
+    ({ message }) => message.type === 'DISNEY_DUAL_NAVIGATION'
+  ).length;
+
+  runAgain();
+
+  assert.equal(initialNavigationMessages, 1);
+  assert.equal(posted.filter(
+    ({ message }) => message.type === 'DISNEY_DUAL_NAVIGATION'
+  ).length, 1);
 });

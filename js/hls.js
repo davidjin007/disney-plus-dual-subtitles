@@ -289,7 +289,14 @@
       };
     }
 
-    async function load({ playlistUrl, track, identity = track, reset = false, priorityTimeSec = null }) {
+    async function load({
+      playlistUrl,
+      track,
+      identity = track,
+      reset = false,
+      priorityTimeSec = null,
+      allowStandaloneAbsolute = false
+    }) {
       if (!playlistUrl) return result('failed', generation, 0, 1);
       if (controller) controller.abort();
       generation += 1;
@@ -333,12 +340,17 @@
         const parsed = parseVttSegment(playlistText, {
           segment: null,
           track,
-          allowAbsoluteWithoutAnchor: true,
+          allowAbsoluteWithoutAnchor: allowStandaloneAbsolute === true,
           sourceUrl: playlistUrl
         });
         if (!parsed.ok) {
           errors += 1;
           reportError('VTT_PARSE_FAILED');
+          return result('failed', runGeneration, processedCount, errors);
+        }
+        if (!parsed.anchored && parsed.rawCueCount > 0) {
+          errors += 1;
+          reportError('VTT_UNANCHORED');
           return result('failed', runGeneration, processedCount, errors);
         }
         if (current(runGeneration, runController) && parsed.cues.length) onCues(parsed.cues, runGeneration);

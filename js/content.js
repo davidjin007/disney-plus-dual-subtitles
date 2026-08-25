@@ -25,6 +25,12 @@ const seekObservedVideos = new WeakSet();
 let currentClockVideo = null;
 let seekRecoveryTimer = null;
 let lastFallbackProbeAt = 0;
+let activeInterceptorNavigation = null;
+let subtitleStateGeneration = 0;
+
+function currentNavigationRouteKey() {
+  return `${location.pathname || ''}${location.search || ''}${location.hash || ''}` || '/';
+}
 
 function subtitlePriorityTimeSec() {
   const video = getActiveVideo();
@@ -206,7 +212,7 @@ function tryContentClockFallbacks(video, eventName) {
     videoTimeSec: video.currentTime,
     source: 'shadow-progress',
     observedAt
-  }, video)) {
+  }, video, video.currentTime)) {
     window.disneyStableOffset = video.currentTime - shadowTimeSec;
     logSeekDiagnostic(eventName, video, shadowTimeSec);
     return true;
@@ -218,7 +224,7 @@ function tryContentClockFallbacks(video, eventName) {
     videoTimeSec: video.currentTime,
     source: 'accessibility',
     observedAt
-  }, video)) {
+  }, video, video.currentTime)) {
     window.disneyStableOffset = video.currentTime - accessibilityTimeSec;
     logSeekDiagnostic(eventName, video, accessibilityTimeSec);
     return true;
@@ -306,6 +312,8 @@ function observeSeekEvents(video) {
 }
 
 function resetSubtitleState() {
+  subtitleStateGeneration += 1;
+  const resetGeneration = subtitleStateGeneration;
   console.log("Disney+ Dual Subtitles: Resetting state for new video...");
   primarySubs = [];
   secondarySubs = [];
@@ -333,6 +341,7 @@ function resetSubtitleState() {
   // Load from cache if available
   const videoId = getVideoId();
   chrome.storage.local.get(['subtitleCache'], (data) => {
+    if (resetGeneration !== subtitleStateGeneration) return;
     const cache = data.subtitleCache || {};
     if (cache[videoId]) {
       console.log("Disney+ Dual Subtitles: Restoring subtitle map from cache for", videoId);
@@ -389,6 +398,19 @@ function applyCurrentStyles() {
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
 
+  if (event.data.type === 'DISNEY_DUAL_NAVIGATION') {
+    const payload = event.data.payload;
+    if (!window.DisneyDualTimeline.isNavigationStatePayload(payload)) return;
+    const previousNavigation = activeInterceptorNavigation;
+    activeInterceptorNavigation = payload;
+    if (previousNavigation && (previousNavigation.generation !== payload.generation
+      || previousNavigation.routeKey !== payload.routeKey)) {
+      lastUrl = location.href;
+      resetSubtitleState();
+    }
+    return;
+  }
+
   if (event.data.type === 'DISNEY_DUAL_PLAYBACK_CLOCK') {
     const payload = event.data.payload;
     if (!window.DisneyDualTimeline.isPlaybackClockPayload(payload)
@@ -396,7 +418,7 @@ window.addEventListener('message', (event) => {
     const activeVideo = getActiveVideo();
     if (!activeVideo) return;
 
-    if (disneySeekClock.acceptClock(payload, activeVideo)) {
+    if (disneySeekClock.acceptClock(payload, activeVideo, activeVideo.currentTime)) {
       window.disneyStableOffset = activeVideo.currentTime - payload.presentationTimeSec;
       logSeekDiagnostic('clock', activeVideo, payload.presentationTimeSec);
     }
@@ -405,13 +427,25 @@ window.addEventListener('message', (event) => {
 
   if (event.data.type !== 'DISNEY_SUB_INTERCEPT') return;
 
+  if (!window.DisneyDualTimeline.isCurrentNavigationMessage(
+    event.data,
+    activeInterceptorNavigation,
+    currentNavigationRouteKey()
+  )) return;
+
   const { url, lang, isMaster, subtitlesMap } = event.data;
-  console.log("Disney+ Dual Subtitles: Intercepted raw track", lang, typeof url === 'string' ? url.substring(0, 100) + '...' : '');
+  console.log("Disney+ Dual Subtitles: Intercepted subtitle resource", {
+    lang,
+    isMaster: Boolean(isMaster),
+    hasSubtitleMap: Boolean(subtitlesMap)
+  });
 
   // If this is a master mapping
   if (subtitlesMap) {
     console.log("Disney+ Dual Subtitles: Got master subtitle map!", Object.keys(subtitlesMap));
     resetSubtitleState();
+    const masterStateGeneration = subtitleStateGeneration;
+    const masterNavigationGeneration = event.data.navigationGeneration;
     Object.assign(subtitleLangMap, subtitlesMap);
 
     // Save detected languages for the popup
@@ -420,6 +454,8 @@ window.addEventListener('message', (event) => {
     // Build/Update persistent cache
     const videoId = getVideoId();
     chrome.storage.local.get(['subtitleCache'], (data) => {
+      if (masterStateGeneration !== subtitleStateGeneration
+        || masterNavigationGeneration !== activeInterceptorNavigation?.generation) return;
       let cache = data.subtitleCache || {};
       cache[videoId] = {
         map: subtitleLangMap,
