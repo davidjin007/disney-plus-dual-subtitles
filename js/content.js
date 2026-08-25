@@ -16,12 +16,6 @@ let extensionConfig = {
 };
 
 let subtitleLangMap = {}; // Maps key (e.g. "en-cc") -> {url, lang, name, isCC, isForced}
-let m3u8ContentCache = {}; // Cache for .m3u8 text contents
-// Helper for rate limiting
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 let primarySubs = []; // Array of parsed chunks: {start, end, text}
 let secondarySubs = [];
 let videoElement = null;
@@ -31,6 +25,55 @@ const seekObservedVideos = new WeakSet();
 let currentClockVideo = null;
 let seekRecoveryTimer = null;
 let lastFallbackProbeAt = 0;
+
+function subtitlePriorityTimeSec() {
+  const video = getActiveVideo();
+  if (!video) return 0;
+  const clockTime = disneySeekClock.effectiveTime(video.currentTime, video);
+  if (Number.isFinite(clockTime)) return Math.max(0, clockTime - (Number(window.disneyDualSubDelay) || 0));
+  return Math.max(0, video.currentTime - (Number(window.disneyStableOffset) || 0));
+}
+
+function updateSegmentOffsets(snapshot) {
+  if (!snapshot?.segments) return;
+  if (!window.disneySegmentOffsets) window.disneySegmentOffsets = {};
+  for (const segment of snapshot.segments) {
+    if (Number.isFinite(segment.absoluteStart)) {
+      window.disneySegmentOffsets[segment.url] = segment.absoluteStart;
+    }
+  }
+}
+
+function createSubtitleLoader(target) {
+  return window.DisneyDualHls.createTrackLoader({
+    fetchFn: (url, options) => fetch(url, options),
+    segmentDelayMs: 50,
+    getPriorityTimeSec: subtitlePriorityTimeSec,
+    onSnapshot: updateSegmentOffsets,
+    onCues(cues) {
+      if (target === 'primary') {
+        primarySubs = window.DisneyDualHls.mergeCues(primarySubs, cues);
+      } else {
+        secondarySubs = window.DisneyDualHls.mergeCues(secondarySubs, cues);
+      }
+      const total = target === 'primary' ? primarySubs.length : secondarySubs.length;
+      console.log(`Disney+ Dual Subtitles: Loaded ${cues.length} ${target} cues (Total: ${total})`);
+    },
+    onError({ code, generation }) {
+      console.warn('[DDST-HLS] ' + JSON.stringify({ target, generation, code }));
+    }
+  });
+}
+
+const subtitleLoaders = {
+  primary: createSubtitleLoader('primary'),
+  secondary: createSubtitleLoader('secondary')
+};
+
+function cancelSubtitleLoads(reset = false) {
+  subtitleLoaders.primary.cancel({ reset });
+  subtitleLoaders.secondary.cancel({ reset });
+}
 
 let subtitleBaseUrls = {
   primary: [],
@@ -185,6 +228,7 @@ function tryContentClockFallbacks(video, eventName) {
 
 function beginSeekGate(video, eventName) {
   if (!video) return;
+  cancelSubtitleLoads(false);
   if (seekRecoveryTimer) {
     clearTimeout(seekRecoveryTimer);
     seekRecoveryTimer = null;
@@ -266,7 +310,7 @@ function resetSubtitleState() {
   primarySubs = [];
   secondarySubs = [];
   subtitleLangMap = {};
-  processedSegments.clear();
+  cancelSubtitleLoads(true);
   subtitleBaseUrls = { primary: [], secondary: [] };
   if (window.disneySegmentOffsets) window.disneySegmentOffsets = {};
   disneySeekClock.reset();
@@ -455,7 +499,9 @@ window.addEventListener('message', (event) => {
 
     if (target) {
       if (url.includes('.vtt')) {
-        fetchAndAppendSegment(url, target);
+        // Playlist-driven downloads own segment fetching. A standalone VTT is
+        // only used when no media playlist has been selected for this track.
+        if (subtitleBaseUrls[target].length === 0) loadSubtitleTarget(url, target, true);
       } else {
         loadSubtitleTarget(url, target);
       }
@@ -472,39 +518,6 @@ setInterval(() => {
   }
 }, 2000);
 
-let processedSegments = new Set();
-
-async function fetchAndAppendSegment(url, target = 'secondary') {
-  if (processedSegments.has(url)) return;
-  processedSegments.add(url);
-
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return;
-    const text = await res.text();
-
-    // Determine the timeline offset
-    // Priority 1: Check the global offset map (hydrated by M3U8 parsing)
-    let timelineOffset = 0;
-    if (window.disneySegmentOffsets && window.disneySegmentOffsets[url] !== undefined) {
-      timelineOffset = window.disneySegmentOffsets[url];
-    }
-
-    // Parse VTT (passing null for timelineOffset forces it to check MPEGTS headers if our map failed)
-    const newCues = parseVTT(text, timelineOffset, url);
-
-    const targetArray = target === 'primary' ? primarySubs : secondarySubs;
-    for (const cue of newCues) {
-      if (!targetArray.some(existing => Math.abs(existing.start - cue.start) < 0.1)) {
-        targetArray.push(cue);
-      }
-    }
-    targetArray.sort((a, b) => a.start - b.start);
-  } catch (err) {
-    console.error(`Failed to load VTT segment for ${target}:`, err);
-  }
-}
-
 // Listen for config changes
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'sync') {
@@ -512,6 +525,7 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
     if (changes.primaryLang) {
       extensionConfig.primaryLang = changes.primaryLang.newValue;
       if (extensionConfig.primaryLang === 'none') {
+        subtitleLoaders.primary.cancel({ reset: true });
         primarySubs = [];
       } else {
         const targetLang = Object.keys(subtitleLangMap).find(k => k.startsWith(extensionConfig.primaryLang));
@@ -525,6 +539,7 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
     if (changes.secondaryLang) {
       extensionConfig.secondaryLang = changes.secondaryLang.newValue;
       if (extensionConfig.secondaryLang === 'none') {
+        subtitleLoaders.secondary.cancel({ reset: true });
         secondarySubs = [];
       } else {
         const targetLang = Object.keys(subtitleLangMap).find(k => k.startsWith(extensionConfig.secondaryLang));
@@ -581,22 +596,13 @@ function injectHideNativeCSS() {
 }
 
 async function loadSubtitleTarget(targetInput, target = 'secondary', skipClear = false) {
-  // targetInput can be a URL string (backward compat) or our new metadata object
   const url = typeof targetInput === 'string' ? targetInput : targetInput?.url;
   if (!url) return;
+  const language = target === 'primary' ? extensionConfig.primaryLang : extensionConfig.secondaryLang;
 
-  console.log(`Disney+ Dual Subtitles: Loading ${target} subtitles (skipClear=${skipClear}) for language [${target === 'primary' ? extensionConfig.primaryLang : extensionConfig.secondaryLang}] from:`, url);
+  console.log(`Disney+ Dual Subtitles: Loading ${target} subtitles (skipClear=${skipClear}) for language [${language}]`);
 
   if (!skipClear) {
-    // Clear processedSegments for this target so it can be re-loaded if switched back
-    const currentBases = subtitleBaseUrls[target] || [];
-    for (const segUrl of processedSegments) {
-      if (currentBases.some(base => segUrl.startsWith(base))) {
-        processedSegments.delete(segUrl);
-      }
-    }
-
-    // Clear existing state for this target to prevent mixing languages
     if (target === 'primary') {
       primarySubs = [];
       subtitleBaseUrls.primary = [];
@@ -606,7 +612,6 @@ async function loadSubtitleTarget(targetInput, target = 'secondary', skipClear =
     }
   }
 
-  // Store the base URL to identify segment requests later
   try {
     const base = url.substring(0, url.lastIndexOf('/') + 1);
     if (!subtitleBaseUrls[target].includes(base)) {
@@ -614,270 +619,13 @@ async function loadSubtitleTarget(targetInput, target = 'secondary', skipClear =
     }
   } catch (e) { }
 
-  try {
-    let text;
-    if (m3u8ContentCache[url]) {
-      text = m3u8ContentCache[url];
-    } else {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error("Network response was not ok");
-      text = await res.text();
-      if (url.includes('.m3u8')) m3u8ContentCache[url] = text;
-    }
-
-    if (url.includes('.m3u8')) {
-      // Pass the intended language to parseM3u8 for cancellation check
-      const intendedLang = target === 'primary' ? extensionConfig.primaryLang : extensionConfig.secondaryLang;
-      await parseM3u8(url, text, target, intendedLang);
-    } else {
-      if (target === 'primary') {
-        primarySubs = parseVTT(text, 0, url);
-      } else {
-        secondarySubs = parseVTT(text, 0, url);
-      }
-    }
-  } catch (err) {
-    console.error(`Failed to load ${target} subtitles:`, err);
-  }
-}
-
-async function parseM3u8(baseUrl, m3u8Text, target = 'secondary', intendedLang = null) {
-  const lines = m3u8Text.split('\n');
-  const basePath = baseUrl.substring(0, baseUrl.lastIndexOf('/') + 1);
-  let segmentList = [];
-  let currentOffset = 0;
-
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].trim();
-    if (line.startsWith('#EXTINF:')) {
-      // Parse duration (e.g. "#EXTINF:10.000,")
-      const durationMatch = line.match(/#EXTINF:([\d.]+)/);
-      const duration = durationMatch ? parseFloat(durationMatch[1]) : 0;
-
-      let j = i + 1;
-      while (j < lines.length && (lines[j].trim() === '' || lines[j].trim().startsWith('#'))) {
-        j++;
-      }
-      if (j < lines.length) {
-        const urlLine = lines[j].trim();
-        const url = urlLine.startsWith('http') ? urlLine : basePath + urlLine;
-        segmentList.push({ url, offset: currentOffset });
-        currentOffset += duration;
-        i = j;
-      }
-    }
-  }
-
-  console.log(`Disney+ Dual Subtitles: Found ${segmentList.length} VTT segments for ${target}. Total duration: ${currentOffset.toFixed(1)}s. Starting download...`);
-
-  if (!window.disneySegmentOffsets) window.disneySegmentOffsets = {};
-  for (const seg of segmentList) {
-    // Correcting the offset map to use the real segment offset from M3U8
-    window.disneySegmentOffsets[seg.url] = seg.offset;
-  }
-
-  let allCues = [];
-  let segmentsProcessed = 0;
-  let emptySegments = 0;
-
-  // Priority sorting: segments AFTER current time first, then segments before.
-  const video = getActiveVideo();
-  const currentTime = video ? (video.currentTime - (window.disneyStableOffset || 0) - (window.disneyDualSubDelay || 0)) : 0;
-
-  // Priority sorting: segments NEAREST to current playback time first.
-  const sortedSegments = [...segmentList].sort((a, b) => {
-    const distA = Math.abs(a.offset - currentTime);
-    const distB = Math.abs(b.offset - currentTime);
-    return distA - distB;
+  return subtitleLoaders[target].load({
+    playlistUrl: url,
+    track: target,
+    identity: language,
+    reset: !skipClear,
+    priorityTimeSec: subtitlePriorityTimeSec()
   });
-
-  // Unique ID for this download task to allow interruptions on seek
-  const taskId = Math.random().toString(36).substring(7);
-  if (target === 'primary') window.lastPrimaryTaskId = taskId;
-  else window.lastSecondaryTaskId = taskId;
-
-  for (const segment of sortedSegments) {
-    // Cancellation check: Language switch
-    const currentLabel = target === 'primary' ? extensionConfig.primaryLang : extensionConfig.secondaryLang;
-    if (intendedLang && currentLabel !== intendedLang) {
-      console.log(`Disney+ Dual Subtitles: Cancellation triggered for ${target} [${intendedLang} -> ${currentLabel}]. Stopping.`);
-      return;
-    }
-
-    // Cancellation check: Reprioritization (Seek)
-    const lastId = target === 'primary' ? window.lastPrimaryTaskId : window.lastSecondaryTaskId;
-    if (lastId !== taskId) {
-      console.log(`Disney+ Dual Subtitles: Reprioritization triggered for ${target}. Stopping old task.`);
-      return;
-    }
-
-    if (processedSegments.has(segment.url)) continue;
-
-    // Delay for rate limiting
-    await sleep(50);
-
-    try {
-      // Double check processed map after sleep to avoid race
-      if (processedSegments.has(segment.url)) continue;
-      processedSegments.add(segment.url);
-
-      const segRes = await fetch(segment.url);
-      const segText = await segRes.text();
-
-      const cues = parseVTT(segText, segment.offset, segment.url);
-      if (cues.length === 0) {
-        emptySegments++;
-        // Low-level log for developers to see it's intentional
-        // console.log(`Disney+ Dual Subtitles: Segment ${segment.url} is empty (Normal for Forced tracks).`);
-      }
-      allCues = allCues.concat(cues);
-
-      segmentsProcessed++;
-      
-      // Partial flush to show subtitles as they download
-      if (segmentsProcessed === 1 || segmentsProcessed % 5 === 0) {
-        const targetArray = target === 'primary' ? primarySubs : secondarySubs;
-        let addedCount = 0;
-        for (const c of allCues) {
-          if (!targetArray.some(e => Math.abs(e.start - c.start) < 0.1)) {
-            targetArray.push(c);
-            addedCount++;
-          }
-        }
-        targetArray.sort((a, b) => a.start - b.start);
-        if (addedCount > 0) {
-          console.log(`Disney+ Dual Subtitles: Loaded ${addedCount} new cues for ${target} (Total: ${targetArray.length})`);
-        }
-        allCues = []; // Clear buffer once pushed
-      }
-    } catch (e) {
-      console.error(`Failed to fetch VTT segment for ${target}:`, e);
-    }
-  }
-
-  if (allCues.length > 0) {
-    const targetArray = target === 'primary' ? primarySubs : secondarySubs;
-    let addedCount = 0;
-    for (const c of allCues) {
-      if (!targetArray.some(e => Math.abs(e.start - c.start) < 0.1)) {
-        targetArray.push(c);
-        addedCount++;
-      }
-    }
-    targetArray.sort((a, b) => a.start - b.start);
-    if (addedCount > 0) {
-      console.log(`Disney+ Dual Subtitles: Final flush: Loaded ${addedCount} cues for ${target} (Total: ${targetArray.length})`);
-    }
-  }
-
-  // After processing everything (or a large chunk), check if it's suspiciously empty or has content
-  const targetArray = target === 'primary' ? primarySubs : secondarySubs;
-  const langKey = target === 'primary' ? extensionConfig.primaryLang : extensionConfig.secondaryLang;
-  const videoId = getVideoId();
-
-  if (videoId && langKey) {
-    chrome.storage.local.get(['subtitleCache'], (data) => {
-        const cache = data.subtitleCache || {};
-        if (cache[videoId] && cache[videoId].map && cache[videoId].map[langKey]) {
-            const currentObj = cache[videoId].map[langKey];
-            
-            // If we found cues, ensure isEmpty is false
-            if (targetArray.length > 0 && currentObj.isEmpty) {
-                currentObj.isEmpty = false;
-                chrome.storage.local.set({ subtitleCache: cache });
-                console.log(`Disney+ Dual Subtitles: [Info] Track [${langKey}] is no longer empty. Clearing flag.`);
-            } 
-            // If still empty after a significant number of segments, set isEmpty
-            else if (segmentsProcessed > 5 && targetArray.length === 0 && !currentObj.isEmpty) {
-                currentObj.isEmpty = true;
-                chrome.storage.local.set({ subtitleCache: cache });
-                console.warn(`Disney+ Dual Subtitles: [Warning] Track [${langKey}] is entirely empty after ${segmentsProcessed} segments. Flagging as empty.`);
-            }
-        }
-    });
-  }
-
-  console.log(`Disney+ Dual Subtitles: Finished loading all ${target} segments.`);
-}
-
-function parseVTT(vttData, timelineOffset = 0, sourceUrl = null) {
-  const cues = [];
-
-  // Parse X-TIMESTAMP-MAP to find the MPEGTS anchor if present
-  // Example: X-TIMESTAMP-MAP=MPEGTS:1791000,LOCAL:00:00:00.000
-  let mpegtsValue = null;
-  let localValue = 0;
-
-  const headerMatch = vttData.match(/X-TIMESTAMP-MAP=MPEGTS:(\d+),LOCAL:([\d:.]+)/);
-  if (headerMatch) {
-    mpegtsValue = parseInt(headerMatch[1]) / 90000; // 90kHz clock
-    localValue = timeStrToSeconds(headerMatch[2]);
-  }
-
-  // Check for absolute MPEGTS anchor
-  if (mpegtsValue !== null) {
-    // In a perfectly synced world, mpegtsValue - localValue should be 0 for absolute VTTs
-    // on the Disney+ timeline. If it's not, it's a drift adjustment.
-    const driftAdjustment = mpegtsValue - localValue;
-
-    if (Math.abs(driftAdjustment) > 0.1) {
-      // Log drift but don't force-offset yet as it's often small/jitter
-      // console.log(`Disney+ Dual Subtitles: [Anchoring] Drift for ${sourceUrl}: ${driftAdjustment.toFixed(3)}s`);
-    }
-
-    // If we were given a timelineOffset (e.g. from M3U8), and it conflicts, log it
-    if (timelineOffset !== 0 && Math.abs(timelineOffset - driftAdjustment) > 0.1) {
-      // console.log(`Disney+ Dual Subtitles: [Anchoring] Mapping conflict for ${sourceUrl}: M3U8 (${timelineOffset.toFixed(1)}s) vs VTT-Header (${driftAdjustment.toFixed(1)}s).`);
-    }
-  }
-
-  const blocks = vttData.split(/(?:\r?\n){2,}/);
-  
-  // Peak at first cue to decide if VTT is absolute
-  let isAbsolute = false;
-  const firstCueMatch = vttData.match(/(\d{2}:\d{2}:\d{2}\.\d{3}) -->/);
-  if (firstCueMatch) {
-    const firstStart = timeStrToSeconds(firstCueMatch[1]);
-    // If first cue starts mid-way (e.g. at 5 mins) and segment offset is also large,
-    // it's likely an absolute VTT file.
-    if (firstStart > 10 && timelineOffset > 10 && Math.abs(firstStart - timelineOffset) < 120) {
-      isAbsolute = true;
-    }
-  }
-
-  for (let block of blocks) {
-    const lines = block.trim().split(/\r?\n/);
-
-    const firstLine = lines[0].trim();
-    if (firstLine.includes('WEBVTT') || firstLine.includes('X-TIMESTAMP-MAP') ||
-        firstLine.startsWith('STYLE') || firstLine.startsWith('NOTE')) {
-      continue;
-    }
-
-    let timeLineIdx = lines.findIndex(l => l.includes('-->'));
-    if (timeLineIdx !== -1) {
-      const timeParts = lines[timeLineIdx].split('-->');
-      const startStr = timeParts[0].trim();
-      const endStr = timeParts[1].trim().split(' ')[0];
-
-      const text = lines.slice(timeLineIdx + 1)
-        .join(' ')
-        .replace(/<\/?[^>]+(>|$)/g, "")
-        .trim();
-
-      const localStart = timeStrToSeconds(startStr);
-      const localEnd = timeStrToSeconds(endStr);
-
-      const finalOffset = isAbsolute ? 0 : (timelineOffset || 0);
-      cues.push({
-        start: localStart + finalOffset,
-        end: localEnd + finalOffset,
-        text: text,
-        source: sourceUrl ? sourceUrl.split('/').pop() : 'inline'
-      });
-    }
-  }
-  return cues;
 }
 
 function timeStrToSeconds(timeStr) {
@@ -1268,7 +1016,7 @@ function cleanupSubtitles() {
   }
   disneySeekClock.reset();
   currentClockVideo = null;
-  processedSegments.clear();
+  cancelSubtitleLoads(true);
   if (subtitleOverlay) {
     subtitleOverlay.remove();
     subtitleOverlay = null;

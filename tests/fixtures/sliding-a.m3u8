@@ -1,0 +1,9 @@
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:100
+#EXTINF:6.000,
+seg100.vtt?token=old
+#EXTINF:6.000,
+seg101.vtt?token=old
+#EXTINF:6.000,
+seg102.vtt?token=old
