@@ -4,6 +4,9 @@
 (function hookNetworkRequests() {
   console.log("Disney+ Dual Subtitles: Injector loaded, hooking network requests.");
 
+  let lastClockFingerprint = '';
+  const observedVideos = new WeakSet();
+
   // Intercept XMLHttpRequest
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
@@ -136,4 +139,76 @@
 
     return null;
   }
+
+  function getActiveVideo() {
+    const videos = Array.from(document.querySelectorAll('video'));
+    const video = videos.sort((a, b) => {
+      const areaA = (Number(a.clientWidth) || 0) * (Number(a.clientHeight) || 0);
+      const areaB = (Number(b.clientWidth) || 0) * (Number(b.clientHeight) || 0);
+      return areaB - areaA;
+    })[0] || null;
+
+    if (video && !observedVideos.has(video)) {
+      observedVideos.add(video);
+      if (typeof video.addEventListener === 'function') {
+        for (const eventName of ['seeked', 'loadedmetadata', 'durationchange']) {
+          video.addEventListener(eventName, () => setTimeout(() => publishPlaybackClock(true), 100));
+        }
+      }
+    }
+    return video;
+  }
+
+  function readInternalPresentationTimeSec(video) {
+    const players = Array.from(document.querySelectorAll('disney-web-player'))
+      .filter(player => player && player.isConnected !== false)
+      .sort((a, b) => Number(b.mediaElement === video) - Number(a.mediaElement === video));
+
+    for (const player of players) {
+      try {
+        const mediaPlayer = player.mediaPlayer;
+        const timeline = mediaPlayer?.playbackSession?.timeline || mediaPlayer?.timeline;
+        const playheadPositionMs = timeline?.playheadPositionMs;
+        const zeroPositionMs = timeline?.zeroPositionProgramDateTimeMs;
+        if (typeof playheadPositionMs !== 'number' || typeof zeroPositionMs !== 'number'
+          || !Number.isFinite(playheadPositionMs) || !Number.isFinite(zeroPositionMs)) continue;
+
+        const presentationTimeSec = (playheadPositionMs + zeroPositionMs) / 1000;
+        if (presentationTimeSec >= 0 && presentationTimeSec <= 86400) return presentationTimeSec;
+      } catch (_) { /* Disney player internals may change between releases. */ }
+    }
+    return null;
+  }
+
+  function publishPlaybackClock(force = false) {
+    const video = getActiveVideo();
+    if (!video || video.seeking || !Number.isFinite(video.currentTime)) return;
+
+    const presentationTimeSec = readInternalPresentationTimeSec(video);
+    if (!Number.isFinite(presentationTimeSec)) return;
+
+    const payload = {
+      presentationTimeSec,
+      videoTimeSec: video.currentTime,
+      source: 'playback-session',
+      observedAt: performance.now()
+    };
+    const offsetFingerprint = Math.round((payload.presentationTimeSec - payload.videoTimeSec) * 20) / 20;
+    const fingerprint = `${payload.source}:${offsetFingerprint}`;
+    if (!force && fingerprint === lastClockFingerprint) return;
+    lastClockFingerprint = fingerprint;
+
+    window.postMessage({
+      type: 'DISNEY_DUAL_PLAYBACK_CLOCK',
+      payload
+    }, location.origin);
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || event.origin !== location.origin) return;
+    if (event.data?.type === 'DISNEY_DUAL_CLOCK_REQUEST') publishPlaybackClock(true);
+  });
+
+  setTimeout(() => publishPlaybackClock(true), 0);
+  setInterval(() => publishPlaybackClock(false), 500);
 })();

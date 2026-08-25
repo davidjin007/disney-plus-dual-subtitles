@@ -26,6 +26,11 @@ let primarySubs = []; // Array of parsed chunks: {start, end, text}
 let secondarySubs = [];
 let videoElement = null;
 let subtitleOverlay = null;
+const disneySeekClock = window.DisneyDualTimeline.createSeekClock();
+const seekObservedVideos = new WeakSet();
+let currentClockVideo = null;
+let seekRecoveryTimer = null;
+let lastFallbackProbeAt = 0;
 
 let subtitleBaseUrls = {
   primary: [],
@@ -48,6 +53,214 @@ function clearAllIntervals() {
   window.disneyDualIntervals = [];
 }
 
+function nowObservedAt() {
+  return performance.now();
+}
+
+function roundDiagnosticSecond(value) {
+  return Number.isFinite(value) ? Math.round(value * 1000) / 1000 : null;
+}
+
+function hideSubtitleOverlay() {
+  if (!subtitleOverlay) return;
+  subtitleOverlay.style.visibility = 'hidden';
+  const primary = subtitleOverlay.querySelector('.primary');
+  const secondary = subtitleOverlay.querySelector('.secondary');
+  if (primary) primary.style.visibility = 'hidden';
+  if (secondary) secondary.style.visibility = 'hidden';
+}
+
+function logSeekDiagnostic(eventName, video, globalTimeSec = null) {
+  const snapshot = disneySeekClock.snapshot();
+  const clockTimeSec = video
+    ? disneySeekClock.effectiveTime(video.currentTime, video)
+    : null;
+  const effectiveTimeSec = Number.isFinite(clockTimeSec)
+    ? Math.max(0, clockTimeSec - (Number(window.disneyDualSubDelay) || 0))
+    : null;
+  const coverageTimeSec = Number.isFinite(effectiveTimeSec) ? effectiveTimeSec : globalTimeSec;
+  const cueCoverage = Number.isFinite(coverageTimeSec) ? {
+    primary: Boolean(findCueWithPersistence(primarySubs, coverageTimeSec)),
+    secondary: Boolean(findCueWithPersistence(secondarySubs, coverageTimeSec))
+  } : { primary: false, secondary: false };
+
+  console.log('[DDST-SEEK] ' + JSON.stringify({
+    generation: snapshot.generation,
+    event: eventName,
+    localTimeSec: roundDiagnosticSecond(video?.currentTime),
+    globalTimeSec: roundDiagnosticSecond(globalTimeSec),
+    effectiveTimeSec: roundDiagnosticSecond(effectiveTimeSec),
+    clockSource: snapshot.source,
+    cueCoverage
+  }));
+}
+
+function requestPlaybackClock() {
+  window.postMessage({ type: 'DISNEY_DUAL_CLOCK_REQUEST' }, location.origin);
+}
+
+function getOpenOrClosedShadowRoot(host) {
+  if (!host) return null;
+  try {
+    const root = chrome.dom?.openOrClosedShadowRoot?.(host);
+    if (root) return root;
+  } catch (_) { /* The host may not own a shadow root. */ }
+  return host.shadowRoot || null;
+}
+
+function getPlayerRoots() {
+  const roots = [document];
+  const visited = new Set(roots);
+  for (let index = 0; index < roots.length && roots.length < 40; index++) {
+    const root = roots[index];
+    let hosts = [];
+    try {
+      hosts = Array.from(root.querySelectorAll('*'))
+        .filter(element => typeof element.localName === 'string' && element.localName.includes('-'));
+    } catch (_) { /* detached root */ }
+    for (const host of hosts) {
+      const shadowRoot = getOpenOrClosedShadowRoot(host);
+      if (shadowRoot && !visited.has(shadowRoot)) {
+        visited.add(shadowRoot);
+        roots.push(shadowRoot);
+      }
+    }
+  }
+  return roots;
+}
+
+function readShadowProgressTimeSec() {
+  const candidates = [];
+  for (const root of getPlayerRoots()) {
+    let elements = [];
+    try { elements = Array.from(root.querySelectorAll('[aria-valuenow][aria-valuemax]')); } catch (_) { /* detached root */ }
+    for (const element of elements) {
+      candidates.push({
+        current: Number(element.getAttribute('aria-valuenow')),
+        maximum: Number(element.getAttribute('aria-valuemax'))
+      });
+    }
+  }
+  return window.DisneyDualTimeline.selectProgressTimeSec(candidates);
+}
+
+function readAccessibilityTimeSec() {
+  for (const root of getPlayerRoots()) {
+    let element = null;
+    try { element = root.querySelector('.text-to-speech-status'); } catch (_) { /* detached root */ }
+    const value = window.DisneyDualTimeline.parseAccessibilityTimeSec(element?.textContent || '');
+    if (Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+function tryContentClockFallbacks(video, eventName) {
+  if (!video || video.seeking) return false;
+  const observedAt = nowObservedAt();
+  const shadowTimeSec = readShadowProgressTimeSec();
+  if (Number.isFinite(shadowTimeSec) && disneySeekClock.acceptClock({
+    presentationTimeSec: shadowTimeSec,
+    videoTimeSec: video.currentTime,
+    source: 'shadow-progress',
+    observedAt
+  }, video)) {
+    window.disneyStableOffset = video.currentTime - shadowTimeSec;
+    logSeekDiagnostic(eventName, video, shadowTimeSec);
+    return true;
+  }
+
+  const accessibilityTimeSec = readAccessibilityTimeSec();
+  if (Number.isFinite(accessibilityTimeSec) && disneySeekClock.acceptClock({
+    presentationTimeSec: accessibilityTimeSec,
+    videoTimeSec: video.currentTime,
+    source: 'accessibility',
+    observedAt
+  }, video)) {
+    window.disneyStableOffset = video.currentTime - accessibilityTimeSec;
+    logSeekDiagnostic(eventName, video, accessibilityTimeSec);
+    return true;
+  }
+  return false;
+}
+
+function beginSeekGate(video, eventName) {
+  if (!video) return;
+  if (seekRecoveryTimer) {
+    clearTimeout(seekRecoveryTimer);
+    seekRecoveryTimer = null;
+  }
+  disneySeekClock.beginSeek({
+    videoTimeSec: video.currentTime,
+    videoToken: video,
+    observedAt: nowObservedAt(),
+    accessibilityTimeSec: readAccessibilityTimeSec()
+  });
+  hideSubtitleOverlay();
+  logSeekDiagnostic(eventName, video);
+  requestPlaybackClock();
+}
+
+function recoverSeekClock(video) {
+  const generation = disneySeekClock.snapshot().generation;
+  const startedAt = nowObservedAt();
+
+  function probe() {
+    const snapshot = disneySeekClock.snapshot();
+    if (snapshot.generation !== generation) return;
+    if (snapshot.renderAllowed) {
+      logSeekDiagnostic('resume', video, snapshot.presentationTimeSec);
+      return;
+    }
+
+    requestPlaybackClock();
+    if (tryContentClockFallbacks(video, 'fallback-clock')) return;
+
+    if (nowObservedAt() - startedAt >= 1000) {
+      const acceptedRelative = disneySeekClock.acceptRelativeFallback({
+        videoTimeSec: video.currentTime,
+        videoToken: video,
+        observedAt: nowObservedAt()
+      });
+      if (acceptedRelative) {
+        const relativeSnapshot = disneySeekClock.snapshot();
+        window.disneyStableOffset = video.currentTime - relativeSnapshot.presentationTimeSec;
+        logSeekDiagnostic('relative-resume', video, relativeSnapshot.presentationTimeSec);
+      } else {
+        hideSubtitleOverlay();
+        logSeekDiagnostic('timeout-hidden', video);
+      }
+      return;
+    }
+
+    seekRecoveryTimer = setTimeout(probe, 100);
+  }
+
+  probe();
+}
+
+function reprioritizeSubtitleDownloads() {
+  if (!extensionConfig.enabled) return;
+  Object.keys(subtitleLangMap).forEach(lang => {
+    if (lang === extensionConfig.primaryLang || lang.startsWith(extensionConfig.primaryLang)) {
+      loadSubtitleTarget(subtitleLangMap[lang], 'primary', true);
+    }
+    if (lang === extensionConfig.secondaryLang || lang.startsWith(extensionConfig.secondaryLang)) {
+      loadSubtitleTarget(subtitleLangMap[lang], 'secondary', true);
+    }
+  });
+}
+
+function observeSeekEvents(video) {
+  if (!video || seekObservedVideos.has(video)) return;
+  seekObservedVideos.add(video);
+  video.addEventListener('seeking', () => beginSeekGate(video, 'seeking'));
+  video.addEventListener('seeked', () => {
+    if (!disneySeekClock.snapshot().seeking) beginSeekGate(video, 'seeked-without-seeking');
+    reprioritizeSubtitleDownloads();
+    recoverSeekClock(video);
+  });
+}
+
 function resetSubtitleState() {
   console.log("Disney+ Dual Subtitles: Resetting state for new video...");
   primarySubs = [];
@@ -56,14 +269,22 @@ function resetSubtitleState() {
   processedSegments.clear();
   subtitleBaseUrls = { primary: [], secondary: [] };
   if (window.disneySegmentOffsets) window.disneySegmentOffsets = {};
+  disneySeekClock.reset();
+  currentClockVideo = null;
+  if (seekRecoveryTimer) {
+    clearTimeout(seekRecoveryTimer);
+    seekRecoveryTimer = null;
+  }
 
   if (subtitleOverlay) {
-    subtitleOverlay.style.visibility = 'hidden';
+    hideSubtitleOverlay();
     const prim = subtitleOverlay.querySelector('#disney-dual-primary');
     const sec = subtitleOverlay.querySelector('#disney-dual-secondary');
     if (prim) prim.innerHTML = '';
     if (sec) sec.innerHTML = '';
   }
+
+  requestPlaybackClock();
 
   // Load from cache if available
   const videoId = getVideoId();
@@ -122,9 +343,23 @@ function applyCurrentStyles() {
 
 // Listen for messages from injected script
 window.addEventListener('message', (event) => {
-  if (event.source !== window || !event.data || event.data.type !== 'DISNEY_SUB_INTERCEPT') {
+  if (event.source !== window || event.origin !== location.origin || !event.data) return;
+
+  if (event.data.type === 'DISNEY_DUAL_PLAYBACK_CLOCK') {
+    const payload = event.data.payload;
+    if (!window.DisneyDualTimeline.isPlaybackClockPayload(payload)
+      || payload.source !== 'playback-session') return;
+    const activeVideo = getActiveVideo();
+    if (!activeVideo) return;
+
+    if (disneySeekClock.acceptClock(payload, activeVideo)) {
+      window.disneyStableOffset = activeVideo.currentTime - payload.presentationTimeSec;
+      logSeekDiagnostic('clock', activeVideo, payload.presentationTimeSec);
+    }
     return;
   }
+
+  if (event.data.type !== 'DISNEY_SUB_INTERCEPT') return;
 
   const { url, lang, isMaster, subtitlesMap } = event.data;
   console.log("Disney+ Dual Subtitles: Intercepted raw track", lang, typeof url === 'string' ? url.substring(0, 100) + '...' : '');
@@ -775,21 +1010,9 @@ function setupSync() {
       window.disneyDualIntervals = window.disneyDualIntervals.filter(id => id !== findVideoTimer);
 
       videoElement = vid;
-
-      // Handle re-prioritization on seek
-      videoElement.addEventListener('seeked', () => {
-        console.log("Disney+ Dual Subtitles: Seek detected. Re-prioritizing downloads...");
-        if (extensionConfig.enabled) {
-          Object.keys(subtitleLangMap).forEach(lang => {
-            if (lang === extensionConfig.primaryLang || lang.startsWith(extensionConfig.primaryLang)) {
-              loadSubtitleTarget(subtitleLangMap[lang], 'primary', true);
-            }
-            if (lang === extensionConfig.secondaryLang || lang.startsWith(extensionConfig.secondaryLang)) {
-              loadSubtitleTarget(subtitleLangMap[lang], 'secondary', true);
-            }
-          });
-        }
-      });
+      currentClockVideo = vid;
+      observeSeekEvents(vid);
+      requestPlaybackClock();
 
       // Create subtitle container
       if (!subtitleOverlay) {
@@ -946,26 +1169,41 @@ function setupSync() {
 
         const activeVideo = getActiveVideo();
         if (!activeVideo) {
-          if (subtitleOverlay) subtitleOverlay.style.visibility = 'hidden';
+          hideSubtitleOverlay();
           return;
         }
 
-        // Continuously calibrate offset using high-precision UI time if available
-        const uiTime = guessUITime();
-        if (uiTime !== null) {
-          const currentOffset = activeVideo.currentTime - uiTime;
-          // Calibrate if we see a stable, plausible offset (usually 20.0s)
-          // Fix jitter: Only snap on initial sync or large drifts (>2.0s)
-          const isInitialSync = (Math.abs(window.disneyStableOffset - 20.0) < 0.01);
-          if (isInitialSync || Math.abs(window.disneyStableOffset - currentOffset) > 2.0) {
-            window.disneyStableOffset = currentOffset;
-          }
+        observeSeekEvents(activeVideo);
+        if (currentClockVideo && currentClockVideo !== activeVideo) {
+          currentClockVideo = activeVideo;
+          beginSeekGate(activeVideo, 'video-node-change');
+          recoverSeekClock(activeVideo);
+        } else if (!currentClockVideo) {
+          currentClockVideo = activeVideo;
+          requestPlaybackClock();
         }
 
-        let effectiveTime = activeVideo.currentTime - window.disneyStableOffset - window.disneyDualSubDelay;
+        let globalTime = disneySeekClock.effectiveTime(activeVideo.currentTime, activeVideo);
+        const clockSnapshot = disneySeekClock.snapshot();
+        if (!Number.isFinite(globalTime) && !clockSnapshot.seeking
+          && nowObservedAt() - lastFallbackProbeAt >= 500) {
+          lastFallbackProbeAt = nowObservedAt();
+          requestPlaybackClock();
+          tryContentClockFallbacks(activeVideo, 'initial-fallback');
+          globalTime = disneySeekClock.effectiveTime(activeVideo.currentTime, activeVideo);
+        }
+
+        if (!Number.isFinite(globalTime)) {
+          hideSubtitleOverlay();
+          return;
+        }
+
+        window.disneyStableOffset = activeVideo.currentTime - globalTime;
+        let effectiveTime = globalTime - window.disneyDualSubDelay;
 
         // Ensure effectiveTime isn't negative
         if (effectiveTime < 0) effectiveTime = 0;
+        subtitleOverlay.style.visibility = 'visible';
 
         // Log every 5 seconds
         if (activeVideo.currentTime - lastLogTime > 5 || activeVideo.currentTime < lastLogTime) {
@@ -978,7 +1216,7 @@ function setupSync() {
           const secCue = secondarySubs.find(cue => effectiveTime >= cue.start && effectiveTime <= cue.end);
           const sourceInfo = primCue ? ` [P: ${primCue.source}]` : (secCue ? ` [S: ${secCue.source}]` : "");
 
-          console.log(`Disney+ Dual Subtitles: [Sync] Video: ${activeVideo.currentTime.toFixed(1)}s, Baseline: ${window.disneyStableOffset.toFixed(1)}s, Effective: ${formatTime(effectiveTime)} (${effectiveTime.toFixed(1)}s)${sourceInfo}`);
+          console.log(`Disney+ Dual Subtitles: [Sync] Video: ${activeVideo.currentTime.toFixed(1)}s, Clock: ${disneySeekClock.snapshot().source}, Effective: ${formatTime(effectiveTime)} (${effectiveTime.toFixed(1)}s)${sourceInfo}`);
           lastLogTime = activeVideo.currentTime;
         }
 
@@ -988,30 +1226,6 @@ function setupSync() {
         // Handle Primary
         let currentPrimText = "";
         let primCue = findCueWithPersistence(primarySubs, effectiveTime);
-
-        // [Visual Snap Fallback]
-        if (!primCue) {
-          const nativeText = findNativeSubtitleText();
-          if (nativeText && nativeText.length > 3) {
-            const match = primarySubs.find(cue => {
-              const cleanCueText = cue.text.replace(/<br>/g, " ").replace(/\s+/g, " ").trim();
-              return cleanCueText.toLowerCase().includes(nativeText.toLowerCase()) ||
-                nativeText.toLowerCase().includes(cleanCueText.toLowerCase());
-            });
-
-            if (match) {
-              const midPoint = (match.start + match.end) / 2;
-              const desiredOffset = activeVideo.currentTime - midPoint - window.disneyDualSubDelay;
-
-              if (Math.abs(window.disneyStableOffset - desiredOffset) > 0.5 && Math.abs(window.disneyStableOffset - desiredOffset) < 60) {
-                console.log(`Disney+ Dual Subtitles: [Visual Snap] Matched native text "${nativeText}". recalibrating baseline: ${window.disneyStableOffset.toFixed(1)}s -> ${desiredOffset.toFixed(1)}s`);
-                window.disneyStableOffset = desiredOffset;
-                effectiveTime = activeVideo.currentTime - window.disneyStableOffset - window.disneyDualSubDelay;
-                primCue = match;
-              }
-            }
-          }
-        }
 
         if (primCue) {
           currentPrimText = primCue.text;
@@ -1048,6 +1262,12 @@ function setupSync() {
 function cleanupSubtitles() {
   console.log("Cleaning up dual subtitles...");
   clearAllIntervals();
+  if (seekRecoveryTimer) {
+    clearTimeout(seekRecoveryTimer);
+    seekRecoveryTimer = null;
+  }
+  disneySeekClock.reset();
+  currentClockVideo = null;
   processedSegments.clear();
   if (subtitleOverlay) {
     subtitleOverlay.remove();
