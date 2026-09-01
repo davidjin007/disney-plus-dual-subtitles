@@ -1,6 +1,6 @@
 # 📺 Disney+ Dual Subtitles
 
-[![Version](https://img.shields.io/badge/version-1.3.1--rc1-blue.svg)](manifest.json)
+[![Version](https://img.shields.io/badge/version-1.3.0.3--fullscreen-blue.svg)](manifest.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Browser](https://img.shields.io/badge/Chromium-Supported-success.svg)](https://www.google.com/chrome/)
 
@@ -18,6 +18,7 @@ New to the extension? Check out our **[Interactive Getting Started Guide](https:
 
 - **⏩ Seek-safe synchronization**: Hides stale dual subtitles while seeking and resumes only after a validated whole-title clock is available.
 - **🔄 Fresh subtitle playlists**: Reloads media playlists after seeks and cancels stale playlist/VTT work during language changes or navigation.
+- **🖥️ Fullscreen sync feedback**: Keeps the `[` / `]` manual timing indicator visible when Disney+ enters fullscreen.
 - **🛡️ Anti-Drift Technology (New)**: Automatically detects Absolute vs. Relative VTT timestamps to fix common 7.5-minute subtitle offsets.
 - **♾️ Infinite Streams**: Accumulates cues from Disney's "Sliding Window" manifests into a persistent local database—no more disappearing subtitles.
 - **🎭 Zero-Jitter Display**: Stable, dual-slot layout prevents subtitles from "jumping" or "shaking" when line counts fluctuate.
