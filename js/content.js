@@ -27,6 +27,7 @@ let seekRecoveryTimer = null;
 let lastFallbackProbeAt = 0;
 let activeInterceptorNavigation = null;
 let subtitleStateGeneration = 0;
+let fullscreenPlacementLifecycle = null;
 
 function currentNavigationRouteKey() {
   return `${location.pathname || ''}${location.search || ''}${location.hash || ''}` || '/';
@@ -913,19 +914,17 @@ function setupSync() {
             window.disneyDualSubDelay = window.DisneyDualUi.adjustManualDelay(window.disneyDualSubDelay, e.key);
 
             // Show a temporary toast
-            let toast = document.getElementById('disney-dual-toast');
-            if (!toast) {
-              toast = document.createElement('div');
-              toast.id = 'disney-dual-toast';
-              toast.style.cssText = `
+            const toast = window.DisneyDualUi.ensureToastInOverlayHost(document, getActiveVideo(), () => {
+              const newToast = document.createElement('div');
+              newToast.id = 'disney-dual-toast';
+              newToast.style.cssText = `
                           position: fixed !important; top: 15% !important; left: 50% !important; transform: translateX(-50%) !important;
                           background: rgba(0, 0, 0, 0.8) !important; color: white !important; padding: 10px 20px !important;
                           border-radius: 5px !important; z-index: 2147483647 !important; font-size: 24px !important; font-weight: bold !important;
                           pointer-events: none !important; transition: opacity 0.3s !important; text-align: center !important;
                       `;
-            }
-
-            placeSubtitleOverlayAndToast(getActiveVideo());
+              return newToast;
+            });
 
             const labelDelayed = chrome.i18n.getMessage('delayed');
             const labelAdvanced = chrome.i18n.getMessage('advanced');
@@ -943,10 +942,12 @@ function setupSync() {
         }, true);
       }
 
-      ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
-        .forEach(eventName => document.addEventListener(eventName, () => {
+      if (!fullscreenPlacementLifecycle) {
+        fullscreenPlacementLifecycle = window.DisneyDualUi.createFullscreenPlacementLifecycle(document, () => {
           placeSubtitleOverlayAndToast(getActiveVideo());
-        }));
+        });
+      }
+      fullscreenPlacementLifecycle.register();
 
       if (typeof window.disneyStableOffset === 'undefined') {
         window.disneyStableOffset = 20.0; // Default to 20s as observed
@@ -1051,6 +1052,7 @@ function setupSync() {
 function cleanupSubtitles() {
   console.log("Cleaning up dual subtitles...");
   clearAllIntervals();
+  if (fullscreenPlacementLifecycle) fullscreenPlacementLifecycle.unregister();
   if (seekRecoveryTimer) {
     clearTimeout(seekRecoveryTimer);
     seekRecoveryTimer = null;

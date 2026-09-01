@@ -31,7 +31,37 @@ function makeNode(name) {
 
 function makeDocument() {
   const body = makeNode('body');
-  return { body, fullscreenElement: null };
+  const listeners = new Map();
+
+  function findById(node, id) {
+    if (node.id === id) return node;
+    for (const child of node.children) {
+      const match = findById(child, id);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  return {
+    body,
+    fullscreenElement: null,
+    getElementById(id) {
+      return findById(body, id) || (this.fullscreenElement && findById(this.fullscreenElement, id));
+    },
+    addEventListener(name, handler) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(handler);
+    },
+    removeEventListener(name, handler) {
+      listeners.get(name)?.delete(handler);
+    },
+    listenerCount(name) {
+      return listeners.get(name)?.size || 0;
+    },
+    dispatch(name) {
+      for (const handler of listeners.get(name) || []) handler();
+    }
+  };
 }
 
 test('uses document body as the overlay host outside fullscreen', () => {
@@ -100,6 +130,44 @@ test('repeated placement preserves the same node identity', () => {
   assert.equal(document.body.children.length, 1);
   assert.equal(document.body.children[0], overlay);
   assert.equal(document.body.children[0], firstReference);
+});
+
+test('creates and attaches the first toast before document lookup can find it', () => {
+  const document = makeDocument();
+  let createdToast = null;
+
+  assert.equal(typeof ui.ensureToastInOverlayHost, 'function');
+  const toast = ui.ensureToastInOverlayHost(document, null, () => {
+    createdToast = makeNode('toast');
+    createdToast.id = 'disney-dual-toast';
+    return createdToast;
+  });
+
+  assert.equal(toast, createdToast);
+  assert.equal(toast.parentElement, document.body);
+  assert.equal(document.getElementById('disney-dual-toast'), createdToast);
+});
+
+test('fullscreen placement lifecycle registers once and unregisters on cleanup', () => {
+  const document = makeDocument();
+  let placements = 0;
+
+  assert.equal(typeof ui.createFullscreenPlacementLifecycle, 'function');
+  const lifecycle = ui.createFullscreenPlacementLifecycle(document, () => { placements += 1; });
+  lifecycle.register();
+  lifecycle.register();
+
+  assert.equal(document.listenerCount('fullscreenchange'), 1);
+  assert.equal(document.listenerCount('webkitfullscreenchange'), 1);
+  document.dispatch('fullscreenchange');
+  document.dispatch('webkitfullscreenchange');
+  assert.equal(placements, 2);
+
+  lifecycle.unregister();
+  assert.equal(document.listenerCount('fullscreenchange'), 0);
+  assert.equal(document.listenerCount('webkitfullscreenchange'), 0);
+  document.dispatch('fullscreenchange');
+  assert.equal(placements, 2);
 });
 
 test('adjusts the manual subtitle delay in signed half-second steps', () => {
